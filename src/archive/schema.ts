@@ -142,29 +142,90 @@ WHERE raw_json IS NOT NULL AND json_valid(raw_json)`,
   ],
 ];
 
+const ADD_COLUMN_RE = /^\s*ALTER\s+TABLE\s+["'`\[]?(\w+)["'`\]]?\s+ADD\s+(?:COLUMN\s+)?["'`\[]?(\w+)["'`\]]?\b/i;
+
+const UPSERT_VERSION = `INSERT INTO meta (key, value, updated_at) VALUES ('schema_version', ?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+WHERE CAST(meta.value AS INTEGER) < CAST(excluded.value AS INTEGER)`;
+
+function errorText(err: unknown, depth = 0): string {
+  if (depth > 4) return "";
+  if (!(err instanceof Error)) return String(err);
+  return err.cause ? `${err.message} ${errorText(err.cause, depth + 1)}` : err.message;
+}
+
+function isMissingMetaTable(err: unknown): boolean {
+  return /no such table:\s*["'`\[]?meta["'`\]]?\b/i.test(errorText(err));
+}
+
+async function readSchemaVersion(db: D1Database): Promise<number> {
+  try {
+    const row = await db.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).first<{ value: string }>();
+    if (!row) return 0;
+    const raw = row.value.trim();
+    if (!/^\d+$/.test(raw)) {
+      throw new Error(`Invalid schema_version in meta: ${row.value}`);
+    }
+    return Number(raw);
+  } catch (err) {
+    if (isMissingMetaTable(err)) return 0;
+    throw err;
+  }
+}
+
+async function filterExistingColumns(db: D1Database, statements: string[]): Promise<string[]> {
+  const columnsByTable = new Map<string, Set<string>>();
+  const pending: string[] = [];
+  for (const sql of statements) {
+    const stripped = sql.replace(/^\s*(?:--[^\n]*\n\s*)*/, "");
+    const match = ADD_COLUMN_RE.exec(stripped);
+    if (!match) {
+      pending.push(sql);
+      continue;
+    }
+    const table = match[1].toLowerCase();
+    const column = match[2].toLowerCase();
+    let cols = columnsByTable.get(table);
+    if (!cols) {
+      const { results } = await db.prepare(`SELECT name FROM pragma_table_info(?)`).bind(match[1]).all<{ name: string }>();
+      cols = new Set(results.map((r) => r.name.toLowerCase()));
+      columnsByTable.set(table, cols);
+    }
+    if (!cols.has(column)) {
+      pending.push(sql);
+      cols.add(column);
+    }
+  }
+  return pending;
+}
+
 let schemaReady = false;
+
+/** Reset the per-isolate schema cache (for tests). */
+export function resetSchemaCache(): void {
+  schemaReady = false;
+}
 
 export async function ensureSchema(db: D1Database): Promise<void> {
   if (schemaReady) return;
-  let version = 0;
-  try {
-    const row = await db.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).first<{ value: string }>();
-    version = Number(row?.value ?? 0) || 0;
-  } catch {
-    version = 0; // meta does not exist yet
-  }
+  const version = await readSchemaVersion(db);
   for (let v = version; v < MIGRATIONS.length; v++) {
+    const statements = await filterExistingColumns(db, MIGRATIONS[v]);
     try {
-      await db.batch([
-        ...MIGRATIONS[v].map((sql) => db.prepare(sql)),
-        db
-          .prepare(`INSERT INTO meta (key, value, updated_at) VALUES ('schema_version', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
-          .bind(String(v + 1), Date.now()),
+      const results = await db.batch([
+        ...statements.map((sql) => db.prepare(sql)),
+        db.prepare(UPSERT_VERSION).bind(String(v + 1), Date.now()),
       ]);
+      // Another isolate already advanced schema_version past v + 1; skip what it applied.
+      if (results.at(-1)?.meta?.changes === 0) {
+        const current = await readSchemaVersion(db);
+        if (current > v) v = current - 1;
+      }
     } catch (err) {
       // Another isolate may have applied this version at the same moment.
-      const row = await db.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).first<{ value: string }>().catch(() => null);
-      if (Number(row?.value ?? 0) <= v) throw err;
+      const current = await readSchemaVersion(db).catch(() => 0);
+      if (current <= v) throw err;
+      v = current - 1;
     }
   }
   schemaReady = true;

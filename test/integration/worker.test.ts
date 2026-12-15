@@ -2,7 +2,7 @@ import { createExecutionContext, createScheduledController, waitOnExecutionConte
 import { env } from "cloudflare:workers";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../../src/index";
-import { ensureSchema, MIGRATIONS } from "../../src/archive/schema";
+import { ensureSchema, MIGRATIONS, resetSchemaCache } from "../../src/archive/schema";
 import { FIT_ANALYSIS_VERSION, FIT_PENDING } from "../../src/archive/sync";
 import { createContext, detectDeviceChange } from "../../src/context";
 import { effortRecords, effortsWithHistory } from "../../src/mcp/tools";
@@ -641,6 +641,113 @@ describe("archive repairs", () => {
     const columns = (await env.DB.prepare(`SELECT name FROM pragma_table_info('activities')`).all<{ name: string }>()).results.map((c) => c.name);
     expect(columns).toEqual(expect.arrayContaining(["event_type", "swolf", "fit_version", "workout_type", "workout_structure", "rep_distance_m", "fit_max_hr", "device"]));
     await env.DB.prepare(`DELETE FROM activities WHERE activity_id = ?`).bind(id).run();
+  });
+
+  it("rethrows transient D1 errors when reading schema_version instead of migrating from 0", async () => {
+    const batchSpy = vi.fn(env.DB.batch.bind(env.DB));
+    const flakyDb = new Proxy(env.DB, {
+      get(target, prop, receiver) {
+        if (prop === "batch") return batchSpy;
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (sql.includes("schema_version")) {
+              return { first: () => Promise.reject(new Error("D1_ERROR: Network connection lost.")) };
+            }
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    resetSchemaCache();
+    try {
+      await expect(ensureSchema(flakyDb)).rejects.toThrow("Network connection lost");
+      expect(batchSpy).not.toHaveBeenCalled();
+      const version = await env.DB.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).first<{ value: string }>();
+      expect(version?.value).toBe(String(MIGRATIONS.length));
+      // Failure must not mark the isolate cache ready: a real call still checks the DB and succeeds.
+      await expect(ensureSchema(env.DB)).resolves.toBeUndefined();
+    } finally {
+      resetSchemaCache();
+      await ensureSchema(env.DB);
+    }
+  });
+
+  it("skips existing ALTER TABLE columns and recovers when schema_version is behind", async () => {
+    resetSchemaCache();
+    try {
+      await env.DB.prepare(`UPDATE meta SET value = '3' WHERE key = 'schema_version'`).run();
+      await expect(ensureSchema(env.DB)).resolves.toBeUndefined();
+      const version = await env.DB.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).first<{ value: string }>();
+      expect(version?.value).toBe(String(MIGRATIONS.length));
+    } finally {
+      await env.DB.prepare(`UPDATE meta SET value = ? WHERE key = 'schema_version'`).bind(String(MIGRATIONS.length)).run();
+      resetSchemaCache();
+      await ensureSchema(env.DB);
+    }
+  });
+
+  it("never downgrades schema_version and skips migrations already applied by another isolate", async () => {
+    let sawInitialMiss = false;
+    const batchSpy = vi.fn(env.DB.batch.bind(env.DB));
+    const staleDb = new Proxy(env.DB, {
+      get(target, prop, receiver) {
+        if (prop === "batch") return batchSpy;
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (!sawInitialMiss && sql.includes("SELECT value FROM meta WHERE key = 'schema_version'")) {
+              sawInitialMiss = true;
+              return { first: () => Promise.reject(new Error("D1_ERROR: no such table: meta: SQLITE_ERROR")) };
+            }
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    resetSchemaCache();
+    try {
+      await expect(ensureSchema(staleDb)).resolves.toBeUndefined();
+      // Only migration 0 ran before noticing schema_version was already at the latest version; migrations 1..3 were skipped.
+      expect(batchSpy).toHaveBeenCalledTimes(1);
+      const version = await env.DB.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).first<{ value: string }>();
+      expect(version?.value).toBe(String(MIGRATIONS.length));
+    } finally {
+      resetSchemaCache();
+      await ensureSchema(env.DB);
+    }
+  });
+
+  it("rejects an invalid schema_version value instead of resetting to 0", async () => {
+    const batchSpy = vi.fn(env.DB.batch.bind(env.DB));
+    const corruptDb = new Proxy(env.DB, {
+      get(target, prop, receiver) {
+        if (prop === "batch") return batchSpy;
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (sql.includes("schema_version")) {
+              return { first: () => Promise.resolve({ value: "corrupt" }) };
+            }
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    resetSchemaCache();
+    try {
+      await expect(ensureSchema(corruptDb)).rejects.toThrow("Invalid schema_version");
+      expect(batchSpy).not.toHaveBeenCalled();
+    } finally {
+      resetSchemaCache();
+      await ensureSchema(env.DB);
+    }
   });
 });
 
